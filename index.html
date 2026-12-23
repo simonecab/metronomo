@@ -4,124 +4,184 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Metronomo Web</title>
-<meta name="claude:search" content="Metronomo per tiro dinamico: si imposta il tempo in centesimi di secondo e il volume, poi Start e Stop. Pagina semplice con due campi e due pulsanti.">
 <style>
   :root { color-scheme: light; background: #fff; color: #111; }
-  body { font-family: Arial, sans-serif; text-align: center; margin: 30px 15%; font-size: 1.2em; }
-  input { width: 100%; box-sizing: border-box; font-size: 1em; margin: 8px 0 28px; }
-  button { font-size: 1em; padding: 12px 24px; margin: 0 8px; }
-  #stato { margin-top: 28px; min-height: 1.5em; }
+  body { font-family: Arial, sans-serif; text-align: center; margin: 24px auto; padding: 0 20px; max-width: 640px; font-size: 1.15em; }
+  h1 { margin: 0; font-size: 1.7em; }
+  #vers { margin: 4px 0 24px; color: #555; font-size: .85em; }
+  input, select { width: 100%; box-sizing: border-box; font-size: 1em; margin: 8px 0 22px; }
+  input[type=number], select { padding: 10px; }
+  button { font-size: 1em; padding: 14px 26px; margin: 0 6px 14px; }
+  #stato { margin-top: 12px; min-height: 3em; }
 </style>
 </head>
 <body>
 <h1>Metronomo Web</h1>
+<div id="vers"></div>
 
 <label for="tempo">Tempo (centesimi di secondo):</label>
 <input type="number" id="tempo" min="10" step="10" value="100" inputmode="numeric">
 
 <label for="volume">Volume (%):</label>
-<input type="range" id="volume" min="0" max="100" value="80">
+<input type="range" id="volume" min="0" max="100" value="100">
+
+<label for="motore">Audio:</label>
+<select id="motore">
+  <option value="file">A. Come un brano musicale</option>
+  <option value="sintesi">B. Sintesi del browser</option>
+</select>
 
 <button id="start" type="button">Start</button>
-<button id="stop" type="button">Stop</button>
+<button id="stop" type="button">Stop</button><br>
+<button id="prova" type="button">Tono di prova (5 s)</button>
 
 <div id="stato" role="status"></div>
 
 <script>
-const LOOKAHEAD = 0.2;      // secondi di audio programmati in anticipo
-const TICK_MS = 50;         // periodo di controllo
-const BEEP_S = 0.08;        // durata del bip
-const BEEP_HZ = 1000;
+const VERSIONE = '2.0';
+const DATA = '23/12/2026';
+const BEEP_S = 0.08, BEEP_HZ = 1000, RAMPA_S = 0.003;
+const SR = 16000;           // campioni al secondo del brano (motore A)
+const BRANO_S = 120;        // durata del brano, poi riparte da capo
 
-let ctx = null, master = null, timer = null, nextBeat = 0, period = 1;
-let run = 0;                // identifica l'avvio corrente
 const el = id => document.getElementById(id);
-const stato = msg => { el('stato').textContent = msg; };
+const stato = m => { el('stato').textContent = m; };
+const vol = () => el('volume').value / 100;
+el('vers').textContent = 'Versione ' + VERSIONE + ' del ' + DATA;
 
-// iOS 16.4+: suona anche con il telefono in modalita' silenziosa
-try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+let run = 0, timer = null, spia = null;
 
-function newContext() {
-  if (ctx) { try { ctx.close().catch(() => {}); } catch (e) {} }
-  ctx = new (window.AudioContext || window.webkitAudioContext)();
-  master = ctx.createGain();
-  master.gain.value = el('volume').value / 100;
-  master.connect(ctx.destination);
+// ---------- Motore A: brano WAV generato in memoria ----------
+let player = null, url = null;
+
+function wav(campioni) {
+  const n = campioni.length, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+  const s = (o, x) => { for (let i = 0; i < x.length; i++) v.setUint8(o + i, x.charCodeAt(i)); };
+  s(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); s(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  s(36, 'data'); v.setUint32(40, n * 2, true);
+  new Int16Array(b, 44).set(campioni);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
 }
 
-// Attende che l'audio sia attivo, al massimo 'ms' millisecondi
-function wake(ms) {
-  const c = ctx;
-  if (c.state === 'running') return Promise.resolve(true);
-  const p = Promise.resolve(c.resume()).catch(() => {});
-  return Promise.race([p, new Promise(r => setTimeout(r, ms))])
-    .then(() => c.state === 'running');
-}
-
-function beep(t) {
-  const osc = ctx.createOscillator(), env = ctx.createGain();
-  osc.frequency.value = BEEP_HZ;
-  // Livello pieno per tutta la durata, con rampe brevi contro i click
-  env.gain.setValueAtTime(0, t);
-  env.gain.linearRampToValueAtTime(1, t + 0.003);
-  env.gain.setValueAtTime(1, t + BEEP_S - 0.005);
-  env.gain.linearRampToValueAtTime(0, t + BEEP_S);
-  osc.connect(env);
-  env.connect(master);
-  osc.start(t);
-  osc.stop(t + BEEP_S);
-}
-
-function schedule() {
-  if (ctx.state !== 'running') return;
-  if (nextBeat < ctx.currentTime) nextBeat = ctx.currentTime + 0.05;
-  while (nextBeat < ctx.currentTime + LOOKAHEAD) {
-    beep(nextBeat);
-    nextBeat += period;
+function scriviTono(buf, da, durata) {
+  const n = Math.round(durata * SR), r = RAMPA_S * SR;
+  for (let i = 0; i < n && da + i < buf.length; i++) {
+    const inv = Math.min(1, i / r, (n - i) / r);
+    buf[da + i] = 30000 * inv * Math.sin(2 * Math.PI * BEEP_HZ * i / SR);
   }
 }
 
-function halt() {
-  run++;
-  clearInterval(timer);
-  timer = null;
+// periodo = 0: tono continuo di 5 s; altrimenti battiti
+function brano(periodo) {
+  if (!periodo) { const t = new Int16Array(5 * SR); scriviTono(t, 0, 5); return t; }
+  const battiti = Math.max(1, Math.floor(BRANO_S / periodo));
+  const b = new Int16Array(Math.round(battiti * periodo * SR));
+  for (let k = 0; k < battiti; k++) scriviTono(b, Math.round(k * periodo * SR), BEEP_S);
+  return b;
 }
 
-async function startMetronome() {
+async function avviaFile(periodo) {
+  if (!player) player = new Audio();
+  if (url) URL.revokeObjectURL(url);
+  url = wav(brano(periodo));
+  player.src = url;
+  player.loop = periodo > 0;
+  player.volume = vol();
+  player.muted = false;
+  await player.play();
+}
+
+// ---------- Motore B: Web Audio ----------
+let ctx = null, master = null, nextBeat = 0, period = 1;
+
+function nuovoContesto() {
+  if (ctx) { try { ctx.close().catch(() => {}); } catch (e) {} }
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  master = ctx.createGain();
+  master.gain.value = vol();
+  master.connect(ctx.destination);
+}
+function sveglia(ms) {
+  const c = ctx;
+  if (c.state === 'running') return Promise.resolve(true);
+  const p = Promise.resolve(c.resume()).catch(() => {});
+  return Promise.race([p, new Promise(r => setTimeout(r, ms))]).then(() => c.state === 'running');
+}
+function bip(t, d) {
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.value = BEEP_HZ;
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(1, t + RAMPA_S);
+  g.gain.setValueAtTime(1, t + d - RAMPA_S);
+  g.gain.linearRampToValueAtTime(0, t + d);
+  o.connect(g); g.connect(master);
+  o.start(t); o.stop(t + d);
+}
+function programma() {
+  if (ctx.state !== 'running') return;
+  if (nextBeat < ctx.currentTime) nextBeat = ctx.currentTime + 0.05;
+  while (nextBeat < ctx.currentTime + 0.2) { bip(nextBeat, BEEP_S); nextBeat += period; }
+}
+async function avviaSintesi(periodo) {
+  nuovoContesto();
+  const c = ctx;
+  if (!await sveglia(1000)) throw new Error('audio ' + c.state);
+  if (c !== ctx) return;
+  if (!periodo) { bip(ctx.currentTime + 0.05, 5); return; }
+  period = periodo;
+  nextBeat = ctx.currentTime + 0.05;
+  programma();
+  timer = setInterval(programma, 50);
+}
+
+// ---------- Comandi ----------
+function ferma() {
+  run++;
+  clearInterval(timer); clearInterval(spia);
+  timer = spia = null;
+  if (player) player.pause();
+  if (ctx) { try { ctx.close().catch(() => {}); } catch (e) {} ctx = null; master = null; }
+}
+
+async function avvia(periodo) {
+  ferma();
+  const mio = run, file = el('motore').value === 'file', nome = file ? 'A' : 'B';
+  stato('Avvio...');
+  try {
+    await (file ? avviaFile(periodo) : avviaSintesi(periodo));
+  } catch (e) {
+    if (mio === run) { ferma(); stato('Audio ' + nome + ' non avviato: ' + e.name + ' ' + e.message); }
+    return;
+  }
+  if (mio !== run) return;
+  // Il contatore deve avanzare: se e' fermo, l'uscita audio non sta suonando
+  const pos = () => file ? player.currentTime : (ctx ? ctx.currentTime : 0);
+  const mostra = () => {
+    if (!periodo && (file ? player.ended : pos() > 5.1)) { ferma(); stato('Tono di prova terminato'); return; }
+    stato((periodo ? 'In funzione' : 'Tono di prova') + ', audio ' + nome + ', ' + pos().toFixed(1) + ' s');
+  };
+  mostra();
+  spia = setInterval(mostra, 250);
+}
+
+el('start').addEventListener('click', () => {
   const cs = Number(el('tempo').value);
   if (!(cs >= 10)) { stato('Inserisci un tempo di almeno 10 centesimi'); return; }
-  halt();
-  const mine = run;
-  period = cs / 100;
-  // Contesto non attivo = sospeso o interrotto: ricrearlo dentro il tocco
-  if (!ctx || ctx.state !== 'running') newContext();
-  const ok = await wake(1000);
-  if (mine !== run) return;
-  if (!ok) { stato('Audio bloccato dal browser (' + ctx.state + '): premi di nuovo Start'); return; }
-  nextBeat = ctx.currentTime + 0.05;
-  schedule();
-  timer = setInterval(schedule, TICK_MS);
-  stato('In funzione');
-}
-
-function stopMetronome() {
-  halt();
-  stato('Fermo');
-}
-
-el('start').addEventListener('click', startMetronome);
-el('stop').addEventListener('click', stopMetronome);
-el('volume').addEventListener('input', () => {
-  if (master) master.gain.value = el('volume').value / 100;
+  avvia(cs / 100);
 });
-
-// Ritorno alla pagina dopo blocco schermo, chiamata o cambio app
+el('stop').addEventListener('click', () => { ferma(); stato('Fermo'); });
+el('prova').addEventListener('click', () => avvia(0));
+el('volume').addEventListener('input', () => {
+  if (player) player.volume = vol();
+  if (master) master.gain.value = vol();
+});
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState !== 'visible' || !timer) return;
-  const mine = run;
-  const ok = await wake(1000);
-  if (mine !== run) return;
-  if (!ok) { halt(); stato('Audio interrotto: premi Start'); }
+  if (document.visibilityState !== 'visible' || !timer || !ctx) return;
+  const mio = run, ok = await sveglia(1000);
+  if (mio === run && !ok) { ferma(); stato('Audio interrotto: premi Start'); }
 });
 </script>
 </body>
